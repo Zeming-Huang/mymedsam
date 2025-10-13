@@ -15,7 +15,7 @@ from tiny_vit_sam import TinyViT
 from matplotlib import pyplot as plt
 import cv2
 import torch.multiprocessing as mp
-
+from os.path import dirname
 import argparse
 
 #%% set seeds
@@ -323,7 +323,7 @@ medsam_lite_model.eval()
 
 def MedSAM_infer_npz(gt_path_file):
     npz_name = basename(gt_path_file)
-    task_folder = gt_path_file.split('/')[-2]
+    task_folder = basename(dirname(gt_path_file))
     makedirs(join(pred_save_dir, task_folder), exist_ok=True)
     if (not isfile(join(pred_save_dir, task_folder, npz_name))) or overwrite:
         npz_data = np.load(gt_path_file, 'r', allow_pickle=True) # (H, W, 3)

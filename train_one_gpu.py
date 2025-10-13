@@ -29,6 +29,14 @@ parser.add_argument(
     help="Path to the npy data root."
 )
 parser.add_argument(
+    "-val_data_root", type=str, default=None,
+    help="Path to the validation npy data root. If None, skip validation."
+)
+parser.add_argument(
+    "-val_interval", type=int, default=1,
+    help="Evaluate on validation set every N epochs."
+)
+parser.add_argument(
     "-pretrained_checkpoint", type=str, default="lite_medsam.pth",
     help="Path to the pretrained Lite-MedSAM checkpoint."
 )
@@ -102,6 +110,8 @@ seg_loss_weight = args.seg_loss_weight
 ce_loss_weight = args.ce_loss_weight
 do_sancheck = args.sanity_check
 checkpoint = args.resume
+val_data_root = args.val_data_root
+val_interval = args.val_interval
 
 makedirs(work_dir, exist_ok=True)
 
@@ -135,6 +145,47 @@ def cal_iou(result, reference):
     iou = intersection.float() / union.float()
     
     return iou.unsqueeze(1)
+
+@torch.no_grad()
+def compute_dice_score(pred_logits: torch.Tensor, gt: torch.Tensor) -> float:
+    """
+    Compute mean Dice score for a batch.
+    pred_logits: (B, 1, H, W) raw logits
+    gt:          (B, 1, H, W) 0/1
+    """
+    pred = torch.sigmoid(pred_logits)
+    pred = (pred > 0.5).float()
+    gt = gt.float()
+    intersection = torch.sum(pred * gt, dim=[1, 2, 3])
+    sums = torch.sum(pred, dim=[1, 2, 3]) + torch.sum(gt, dim=[1, 2, 3])
+    dice = (2.0 * intersection + 1e-6) / (sums + 1e-6)
+    return dice.mean().item()
+
+@torch.no_grad()
+def evaluate_on_val(model: nn.Module, data_root_path: str, batch_size_eval: int, num_workers_eval: int, device_eval: str) -> float:
+    """Run a lightweight validation loop on npy validation set and return mean Dice."""
+    if data_root_path is None or not isdir(data_root_path):
+        return float("nan")
+
+    model.eval()
+    val_dataset = NpyDataset(data_root=data_root_path, data_aug=False)
+    if len(val_dataset) == 0:
+        return float("nan")
+    val_loader = DataLoader(val_dataset, batch_size=batch_size_eval, shuffle=False, num_workers=num_workers_eval, pin_memory=True)
+
+    dices: list[float] = []
+    for batch in val_loader:
+        image = batch["image"].to(device_eval)
+        gt2D = batch["gt2D"].to(device_eval)
+        boxes = batch["bboxes"].to(device_eval)
+        logits_pred, _ = model(image, boxes)
+        dice = compute_dice_score(logits_pred, gt2D)
+        dices.append(dice)
+
+    model.train()
+    if len(dices) == 0:
+        return float("nan")
+    return float(np.mean(dices))
 
 # %%
 class NpyDataset(Dataset): 
@@ -380,95 +431,123 @@ if medsam_lite_checkpoint is not None:
     else:
         print(f"Pretained weights {medsam_lite_checkpoint} not found, training from scratch")
 
-medsam_lite_model = medsam_lite_model.to(device)
-medsam_lite_model.train()
+def main():
+    global best_loss
+    medsam_lite_model_local = medsam_lite_model.to(device)
+    medsam_lite_model_local.train()
 
-# %%
-print(f"MedSAM Lite size: {sum(p.numel() for p in medsam_lite_model.parameters())}")
-# %%
-optimizer = optim.AdamW(
-    medsam_lite_model.parameters(),
-    lr=lr,
-    betas=(0.9, 0.999),
-    eps=1e-08,
-    weight_decay=weight_decay,
-)
-lr_scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-    optimizer,
-    mode='min',
-    factor=0.9,
-    patience=5,
-    cooldown=0
-)
-seg_loss = monai.losses.DiceLoss(sigmoid=True, squared_pred=True, reduction='mean')
-ce_loss = nn.BCEWithLogitsLoss(reduction='mean')
-iou_loss = nn.MSELoss(reduction='mean')
-# %%
-train_dataset = NpyDataset(data_root=data_root, data_aug=True)
-train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
+    # %%
+    print(f"MedSAM Lite size: {sum(p.numel() for p in medsam_lite_model_local.parameters())}")
+    # %%
+    optimizer = optim.AdamW(
+        medsam_lite_model_local.parameters(),
+        lr=lr,
+        betas=(0.9, 0.999),
+        eps=1e-08,
+        weight_decay=weight_decay,
+    )
+    lr_scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode='min',
+        factor=0.9,
+        patience=5,
+        cooldown=0
+    )
+    seg_loss = monai.losses.DiceLoss(sigmoid=True, squared_pred=True, reduction='mean')
+    ce_loss = nn.BCEWithLogitsLoss(reduction='mean')
+    iou_loss = nn.MSELoss(reduction='mean')
+    # %%
+    train_dataset = NpyDataset(data_root=data_root, data_aug=True)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=True)
 
-if checkpoint and isfile(checkpoint):
-    print(f"Resuming from checkpoint {checkpoint}")
-    checkpoint = torch.load(checkpoint)
-    medsam_lite_model.load_state_dict(checkpoint["model"], strict=True)
-    optimizer.load_state_dict(checkpoint["optimizer"])
-    start_epoch = checkpoint["epoch"]
-    best_loss = checkpoint["loss"]
-    print(f"Loaded checkpoint from epoch {start_epoch}")
-else:
-    start_epoch = 0
-    best_loss = 1e10
-# %%
-train_losses = []
-for epoch in range(start_epoch + 1, num_epochs):
-    epoch_loss = [1e10 for _ in range(len(train_loader))]
-    epoch_start_time = time()
-    pbar = tqdm(train_loader)
-    for step, batch in enumerate(pbar):
-        image = batch["image"]
-        gt2D = batch["gt2D"]
-        boxes = batch["bboxes"]
-        optimizer.zero_grad()
-        image, gt2D, boxes = image.to(device), gt2D.to(device), boxes.to(device)
-        logits_pred, iou_pred = medsam_lite_model(image, boxes)
-        l_seg = seg_loss(logits_pred, gt2D)
-        l_ce = ce_loss(logits_pred, gt2D.float())
-        #mask_loss = l_seg + l_ce
-        mask_loss = seg_loss_weight * l_seg + ce_loss_weight * l_ce
-        iou_gt = cal_iou(torch.sigmoid(logits_pred) > 0.5, gt2D.bool())
-        l_iou = iou_loss(iou_pred, iou_gt)
-        #loss = mask_loss + l_iou
-        loss = mask_loss + iou_loss_weight * l_iou
-        epoch_loss[step] = loss.item()
-        loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-        pbar.set_description(f"Epoch {epoch} at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}, loss: {loss.item():.4f}")
+    if checkpoint and isfile(checkpoint):
+        print(f"Resuming from checkpoint {checkpoint}")
+        ckpt = torch.load(checkpoint)
+        medsam_lite_model_local.load_state_dict(ckpt["model"], strict=True)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        start_epoch = ckpt["epoch"]
+        best_loss = ckpt["loss"]
+        print(f"Loaded checkpoint from epoch {start_epoch}")
+    else:
+        start_epoch = 0
+        best_loss = 1e10
+    # %%
+    train_losses = []
+    best_val_dice = -1.0
+    for epoch in range(start_epoch + 1, num_epochs):
+        epoch_loss = [1e10 for _ in range(len(train_loader))]
+        epoch_start_time = time()
+        pbar = tqdm(train_loader)
+        for step, batch in enumerate(pbar):
+            image = batch["image"]
+            gt2D = batch["gt2D"]
+            boxes = batch["bboxes"]
+            optimizer.zero_grad()
+            image, gt2D, boxes = image.to(device), gt2D.to(device), boxes.to(device)
+            logits_pred, iou_pred = medsam_lite_model_local(image, boxes)
+            l_seg = seg_loss(logits_pred, gt2D)
+            l_ce = ce_loss(logits_pred, gt2D.float())
+            mask_loss = seg_loss_weight * l_seg + ce_loss_weight * l_ce
+            iou_gt = cal_iou(torch.sigmoid(logits_pred) > 0.5, gt2D.bool())
+            l_iou = iou_loss(iou_pred, iou_gt)
+            loss = mask_loss + iou_loss_weight * l_iou
+            epoch_loss[step] = loss.item()
+            loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+            pbar.set_description(f"Epoch {epoch} at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}, loss: {loss.item():.4f}")
 
-    epoch_end_time = time()
-    epoch_loss_reduced = sum(epoch_loss) / len(epoch_loss)
-    train_losses.append(epoch_loss_reduced)
-    lr_scheduler.step(epoch_loss_reduced)
-    model_weights = medsam_lite_model.state_dict()
-    checkpoint = {
-        "model": model_weights,
-        "epoch": epoch,
-        "optimizer": optimizer.state_dict(),
-        "loss": epoch_loss_reduced,
-        "best_loss": best_loss,
-    }
-    torch.save(checkpoint, join(work_dir, "medsam_lite_latest.pth"))
-    if epoch_loss_reduced < best_loss:
-        print(f"New best loss: {best_loss:.4f} -> {epoch_loss_reduced:.4f}")
-        best_loss = epoch_loss_reduced
-        checkpoint["best_loss"] = best_loss
-        torch.save(checkpoint, join(work_dir, "medsam_lite_best.pth"))
+        epoch_end_time = time()
+        epoch_loss_reduced = sum(epoch_loss) / len(epoch_loss)
+        train_losses.append(epoch_loss_reduced)
+        lr_scheduler.step(epoch_loss_reduced)
+        model_weights = medsam_lite_model_local.state_dict()
+        save_obj = {
+            "model": model_weights,
+            "epoch": epoch,
+            "optimizer": optimizer.state_dict(),
+            "loss": epoch_loss_reduced,
+            "best_loss": best_loss,
+        }
+        torch.save(save_obj, join(work_dir, "medsam_lite_latest.pth"))
+        if epoch_loss_reduced < best_loss:
+            print(f"New best loss: {best_loss:.4f} -> {epoch_loss_reduced:.4f}")
+            best_loss = epoch_loss_reduced
+            save_obj["best_loss"] = best_loss
+            torch.save(save_obj, join(work_dir, "medsam_lite_best.pth"))
 
-    epoch_loss_reduced = 1e10
-    # %% plot loss
-    plt.plot(train_losses)
-    plt.title("Dice + Binary Cross Entropy + IoU Loss")
-    plt.xlabel("Epoch")
-    plt.ylabel("Loss")
-    plt.savefig(join(work_dir, "train_loss.png"))
-    plt.close()
+        # Validation (no early stopping): evaluate every val_interval epochs if val_data_root provided
+        do_val = (val_data_root is not None) and (epoch % max(1, val_interval) == 0)
+        if do_val:
+            val_dice = evaluate_on_val(
+                model=medsam_lite_model_local,
+                data_root_path=val_data_root,
+                batch_size_eval=max(1, batch_size),
+                num_workers_eval=num_workers,
+                device_eval=device,
+            )
+            print(f"Epoch {epoch}: validation Dice = {val_dice:.4f}")
+            # Save best on validation Dice
+            if not np.isnan(val_dice) and val_dice > best_val_dice:
+                print(f"New best val Dice: {best_val_dice:.4f} -> {val_dice:.4f}")
+                best_val_dice = val_dice
+                save_obj_val = {
+                    "model": medsam_lite_model_local.state_dict(),
+                    "epoch": epoch,
+                    "optimizer": optimizer.state_dict(),
+                    "loss": epoch_loss_reduced,
+                    "best_loss": best_loss,
+                    "best_val_dice": best_val_dice,
+                }
+                torch.save(save_obj_val, join(work_dir, "medsam_lite_best_on_val.pth"))
+
+        # %% plot loss
+        plt.plot(train_losses)
+        plt.title("Dice + Binary Cross Entropy + IoU Loss")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.savefig(join(work_dir, "train_loss.png"))
+        plt.close()
+
+if __name__ == '__main__':
+    main()
