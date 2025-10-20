@@ -626,3 +626,257 @@ class TinyViT(nn.Module):
     def forward(self, x):
         x = self.forward_features(x)
         return x
+
+
+# ========================================
+# 跨模态注意力模块 - 用于MRI引导TRUS分割
+# ========================================
+
+class CrossModalAttention(nn.Module):
+    """
+    跨模态注意力机制
+    MRI特征作为Key和Value, TRUS特征作为Query
+    让TRUS学习MRI的高质量特征表达
+    """
+    def __init__(self, in_channels=256, num_heads=8, dropout=0.1):
+        super().__init__()
+        self.in_channels = in_channels
+        self.num_heads = num_heads
+        self.head_dim = in_channels // num_heads
+        
+        assert in_channels % num_heads == 0, "in_channels必须能被num_heads整除"
+        
+        # 线性变换层
+        self.q_linear = nn.Linear(in_channels, in_channels)
+        self.k_linear = nn.Linear(in_channels, in_channels)
+        self.v_linear = nn.Linear(in_channels, in_channels)
+        self.out_linear = nn.Linear(in_channels, in_channels)
+        
+        # 层归一化和dropout
+        self.norm1 = nn.LayerNorm(in_channels)
+        self.norm2 = nn.LayerNorm(in_channels)
+        self.dropout = nn.Dropout(dropout)
+        
+        # 初始化权重
+        self._init_weights()
+    
+    def _init_weights(self):
+        """初始化权重"""
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+    
+    def forward(self, trus_feat, mri_feat):
+        """
+        Args:
+            trus_feat: TRUS特征 (B, C, H, W) -> (B, H*W, C)
+            mri_feat: MRI特征 (B, C, H, W) -> (B, H*W, C)
+        Returns:
+            enhanced_trus_feat: 增强后的TRUS特征 (B, C, H, W)
+        """
+        B, C, H, W = trus_feat.shape
+        
+        # 转换为序列格式 (B, H*W, C)
+        trus_seq = trus_feat.flatten(2).transpose(1, 2)  # (B, H*W, C)
+        mri_seq = mri_feat.flatten(2).transpose(1, 2)    # (B, H*W, C)
+        
+        # 残差连接
+        residual = trus_seq
+        
+        # 层归一化
+        trus_seq = self.norm1(trus_seq)
+        mri_seq = self.norm1(mri_seq)
+        
+        # 线性变换
+        Q = self.q_linear(trus_seq)  # Query from TRUS
+        K = self.k_linear(mri_seq)   # Key from MRI
+        V = self.v_linear(mri_seq)   # Value from MRI
+        
+        # 重塑为多头格式 (B, num_heads, H*W, head_dim)
+        Q = Q.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        K = K.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        V = V.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        
+        # 计算注意力分数
+        scale = self.head_dim ** -0.5
+        attn_scores = torch.matmul(Q, K.transpose(-2, -1)) * scale  # (B, num_heads, H*W, H*W)
+        attn_weights = F.softmax(attn_scores, dim=-1)
+        attn_weights = self.dropout(attn_weights)
+        
+        # 应用注意力
+        attn_output = torch.matmul(attn_weights, V)  # (B, num_heads, H*W, head_dim)
+        
+        # 合并多头
+        attn_output = attn_output.transpose(1, 2).contiguous().view(B, -1, C)
+        
+        # 输出投影
+        attn_output = self.out_linear(attn_output)
+        attn_output = self.dropout(attn_output)
+        
+        # 残差连接
+        enhanced_seq = residual + attn_output
+        
+        # 最终层归一化
+        enhanced_seq = self.norm2(enhanced_seq)
+        
+        # 转换回特征图格式 (B, C, H, W)
+        enhanced_trus_feat = enhanced_seq.transpose(1, 2).view(B, C, H, W)
+        
+        return enhanced_trus_feat
+
+
+class MMDLoss(nn.Module):
+    """
+    最大均值差异损失
+    用于对齐MRI和TRUS特征分布,减少模态间差异
+    """
+    def __init__(self, kernel_mul=2.0, kernel_num=5):
+        super().__init__()
+        self.kernel_mul = kernel_mul
+        self.kernel_num = kernel_num
+    
+    def guassian_kernel(self, source, target, kernel_mul, kernel_num, fix_sigma=None):
+        """计算高斯核"""
+        n_samples = int(source.size()[0]) + int(target.size()[0])
+        total = torch.cat([source, target], dim=0)
+        
+        total0 = total.unsqueeze(0).expand(int(total.size(0)), int(total.size(0)), int(total.size(1)))
+        total1 = total.unsqueeze(1).expand(int(total.size(0)), int(total.size(0)), int(total.size(1)))
+        L2_distance = ((total0 - total1) ** 2).sum(2)
+        
+        if fix_sigma:
+            bandwidth = fix_sigma
+        else:
+            bandwidth = torch.sum(L2_distance.data) / (n_samples ** 2 - n_samples)
+        
+        bandwidth /= kernel_mul ** (kernel_num // 2)
+        bandwidth_list = [bandwidth * (kernel_mul ** i) for i in range(kernel_num)]
+        kernel_val = [torch.exp(-L2_distance / bandwidth_temp) for bandwidth_temp in bandwidth_list]
+        return sum(kernel_val)
+    
+    def forward(self, source, target):
+        """
+        Args:
+            source: TRUS特征 (B, C, H, W)
+            target: MRI特征 (B, C, H, W)
+        Returns:
+            mmd_loss: MMD损失值
+        """
+        # 展平特征 (B, C*H*W)
+        source = source.view(source.size(0), -1)
+        target = target.view(target.size(0), -1)
+        
+        # 计算MMD损失
+        batch_size = int(source.size()[0])
+        kernels = self.guassian_kernel(source, target, self.kernel_mul, self.kernel_num)
+        
+        XX = kernels[:batch_size, :batch_size]
+        YY = kernels[batch_size:, batch_size:]
+        XY = kernels[:batch_size, batch_size:]
+        YX = kernels[batch_size:, :batch_size]
+        
+        mmd_loss = torch.mean(XX + YY - XY - YX)
+        return mmd_loss
+
+
+class AdaptiveFusion(nn.Module):
+    """
+    自适应融合模块
+    动态调节MRI引导的权重,平衡原始TRUS特征和增强特征
+    """
+    def __init__(self, in_channels=256, reduction=16):
+        super().__init__()
+        self.in_channels = in_channels
+        
+        # 全局平均池化
+        self.gap = nn.AdaptiveAvgPool2d(1)
+        
+        # 注意力权重生成
+        self.attention = nn.Sequential(
+            nn.Linear(in_channels * 2, in_channels // reduction),
+            nn.ReLU(inplace=True),
+            nn.Linear(in_channels // reduction, 1),
+            nn.Sigmoid()
+        )
+        
+        # 特征融合
+        self.fusion_conv = nn.Sequential(
+            nn.Conv2d(in_channels * 2, in_channels, 1),
+            nn.BatchNorm2d(in_channels),
+            nn.ReLU(inplace=True)
+        )
+    
+    def forward(self, original_trus, enhanced_trus):
+        """
+        Args:
+            original_trus: 原始TRUS特征 (B, C, H, W)
+            enhanced_trus: 增强后的TRUS特征 (B, C, H, W)
+        Returns:
+            fused_feat: 融合后的特征 (B, C, H, W)
+        """
+        B, C, H, W = original_trus.shape
+        
+        # 计算注意力权重
+        original_global = self.gap(original_trus).view(B, C)  # (B, C)
+        enhanced_global = self.gap(enhanced_trus).view(B, C)  # (B, C)
+        
+        # 拼接全局特征
+        combined_global = torch.cat([original_global, enhanced_global], dim=1)  # (B, 2*C)
+        
+        # 生成融合权重
+        fusion_weight = self.attention(combined_global)  # (B, 1)
+        fusion_weight = fusion_weight.view(B, 1, 1, 1)  # (B, 1, 1, 1)
+        
+        # 加权融合
+        weighted_enhanced = enhanced_trus * fusion_weight
+        weighted_original = original_trus * (1 - fusion_weight)
+        
+        # 特征拼接和融合
+        combined_feat = torch.cat([weighted_original, weighted_enhanced], dim=1)  # (B, 2*C, H, W)
+        fused_feat = self.fusion_conv(combined_feat)  # (B, C, H, W)
+        
+        return fused_feat
+
+
+class CrossModalFeatureExtractor(nn.Module):
+    """
+    跨模态特征提取器
+    整合所有跨模态组件
+    """
+    def __init__(self, in_channels=256, num_heads=8, mmd_weight=0.1):
+        super().__init__()
+        self.mmd_weight = mmd_weight
+        
+        # 跨模态注意力
+        self.cross_modal_attn = CrossModalAttention(in_channels, num_heads)
+        
+        # 自适应融合
+        self.adaptive_fusion = AdaptiveFusion(in_channels)
+        
+        # MMD损失
+        self.mmd_loss = MMDLoss()
+    
+    def forward(self, trus_feat, mri_feat, return_loss=True):
+        """
+        Args:
+            trus_feat: TRUS特征 (B, C, H, W)
+            mri_feat: MRI特征 (B, C, H, W)
+            return_loss: 是否返回MMD损失
+        Returns:
+            enhanced_trus_feat: 增强后的TRUS特征
+            mmd_loss: MMD损失 (如果return_loss=True)
+        """
+        # 跨模态注意力增强
+        enhanced_trus = self.cross_modal_attn(trus_feat, mri_feat)
+        
+        # 自适应融合
+        fused_trus = self.adaptive_fusion(trus_feat, enhanced_trus)
+        
+        if return_loss:
+            # 计算MMD损失
+            mmd_loss = self.mmd_loss(trus_feat, mri_feat)
+            return fused_trus, mmd_loss
+        else:
+            return fused_trus

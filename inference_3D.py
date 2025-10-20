@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from segment_anything.modeling import MaskDecoder, PromptEncoder, TwoWayTransformer
-from tiny_vit_sam import TinyViT
+from tiny_vit_sam import TinyViT, CrossModalFeatureExtractor
 from matplotlib import pyplot as plt
 import cv2
 import torch.multiprocessing as mp
@@ -43,6 +43,11 @@ parser.add_argument(
     type=str,
     default="workdir/lite_medsam.pth",
     help='path to the checkpoint of MedSAM-Lite',
+)
+parser.add_argument(
+    '--dual_modal',
+    action='store_true',
+    help='whether to use dual-modal model (trained with MRI guidance)',
 )
 parser.add_argument(
     '-device',
@@ -80,6 +85,7 @@ pred_save_dir = args.pred_save_dir
 save_overlay = args.save_overlay
 num_workers = args.num_workers
 overwrite = args.overwrite
+use_dual_modal = args.dual_modal
 if save_overlay:
     assert args.png_save_dir is not None, "Please specify the directory to save the overlay image"
     png_save_dir = args.png_save_dir
@@ -89,6 +95,12 @@ makedirs(pred_save_dir, exist_ok=True)
 bbox_shift = 5
 device = torch.device(args.device)
 gt_path_files = sorted(glob(join(data_root, '*.npz'), recursive=True))
+print(f"找到 {len(gt_path_files)} 个.npz文件")
+if len(gt_path_files) == 0:
+    print(f"警告: 在 {data_root} 中没有找到.npz文件")
+    print("请检查数据路径是否正确")
+else:
+    print(f"前3个文件: {gt_path_files[:3]}")
 image_size = 256
 
 def resize_longest_side(image, target_length):
@@ -183,6 +195,91 @@ class MedSAM_Lite(nn.Module):
             align_corners=False,
         )
 
+        return masks
+
+
+class DualModalMedSAM_Lite(nn.Module):
+    """
+    双模态MedSAM模型 - 推理版本
+    推理时仅使用TRUS数据
+    """
+    def __init__(self, 
+                image_encoder, 
+                mask_decoder,
+                prompt_encoder,
+                use_cross_modal=True
+                ):
+        super().__init__()
+        self.use_cross_modal = use_cross_modal
+        
+        # 双编码器
+        self.trus_encoder = image_encoder
+        self.mri_encoder = deepcopy(image_encoder) if use_cross_modal else None
+        
+        # 跨模态特征提取器
+        if use_cross_modal:
+            self.cross_modal_extractor = CrossModalFeatureExtractor(
+                in_channels=256, 
+                num_heads=8, 
+                mmd_weight=0.1
+            )
+        
+        # SAM组件
+        self.mask_decoder = mask_decoder
+        self.prompt_encoder = prompt_encoder
+        
+    def forward(self, trus_image, mri_image, boxes, training=True):
+        """
+        推理时只使用TRUS图像
+        """
+        # TRUS特征编码
+        trus_feat = self.trus_encoder(trus_image)  # (B, 256, 64, 64)
+        
+        if training and self.use_cross_modal and mri_image is not None:
+            # 训练时: MRI引导TRUS特征学习
+            mri_feat = self.mri_encoder(mri_image)  # (B, 256, 64, 64)
+            enhanced_trus_feat, mmd_loss = self.cross_modal_extractor(trus_feat, mri_feat)
+            image_embedding = enhanced_trus_feat
+        elif self.use_cross_modal:
+            # 推理时: 使用训练好的跨模态特征提取器(无MRI输入)
+            # 使用TRUS特征作为Query和Key/Value,利用训练好的注意力机制
+            enhanced_trus_feat, _ = self.cross_modal_extractor(trus_feat, trus_feat)
+            image_embedding = enhanced_trus_feat
+            mmd_loss = None
+        else:
+            # 单模态推理
+            image_embedding = trus_feat
+            mmd_loss = None
+        
+        # SAM解码
+        sparse_embeddings, dense_embeddings = self.prompt_encoder(
+            points=None,
+            boxes=boxes,
+            masks=None,
+        )
+        low_res_masks, iou_predictions = self.mask_decoder(
+            image_embeddings=image_embedding,
+            image_pe=self.prompt_encoder.get_dense_pe(),
+            sparse_prompt_embeddings=sparse_embeddings,
+            dense_prompt_embeddings=dense_embeddings,
+            multimask_output=False,
+        )
+        
+        if training and mmd_loss is not None:
+            return low_res_masks, iou_predictions, mmd_loss
+        else:
+            return low_res_masks, iou_predictions
+
+    @torch.no_grad()
+    def postprocess_masks(self, masks, new_size, original_size):
+        """Do cropping and resizing"""
+        masks = masks[:, :, :new_size[0], :new_size[1]]
+        masks = F.interpolate(
+            masks,
+            size=(original_size[0], original_size[1]),
+            mode="bilinear",
+            align_corners=False,
+        )
         return masks
 
 
@@ -309,14 +406,35 @@ medsam_lite_mask_decoder = MaskDecoder(
         iou_head_hidden_dim=256,
 )
 
-medsam_lite_model = MedSAM_Lite(
-    image_encoder = medsam_lite_image_encoder,
-    mask_decoder = medsam_lite_mask_decoder,
-    prompt_encoder = medsam_lite_prompt_encoder
-)
+# 根据是否使用双模态模型选择不同的模型架构
+if use_dual_modal:
+    print("使用双模态模型进行推理 (仅TRUS输入)")
+    medsam_lite_model = DualModalMedSAM_Lite(
+        image_encoder=medsam_lite_image_encoder,
+        mask_decoder=medsam_lite_mask_decoder,
+        prompt_encoder=medsam_lite_prompt_encoder,
+        use_cross_modal=True
+    )
+else:
+    print("使用单模态模型进行推理")
+    medsam_lite_model = MedSAM_Lite(
+        image_encoder=medsam_lite_image_encoder,
+        mask_decoder=medsam_lite_mask_decoder,
+        prompt_encoder=medsam_lite_prompt_encoder
+    )
 
 medsam_lite_checkpoint = torch.load(medsam_lite_checkpoint_path, map_location='cpu')
-medsam_lite_model.load_state_dict(medsam_lite_checkpoint)
+
+# 处理检查点格式
+if 'model' in medsam_lite_checkpoint:
+    # 如果是训练保存的检查点格式
+    model_state_dict = medsam_lite_checkpoint['model']
+    print(f"加载训练检查点: Epoch {medsam_lite_checkpoint.get('epoch', 'unknown')}")
+else:
+    # 如果是直接的模型权重
+    model_state_dict = medsam_lite_checkpoint
+
+medsam_lite_model.load_state_dict(model_state_dict)
 medsam_lite_model.to(device)
 medsam_lite_model.eval()
 
@@ -347,7 +465,12 @@ def MedSAM_infer_npz(gt_path_file):
             img_256_padded = pad_image(img_256, 256)
             img_256_tensor = torch.tensor(img_256_padded).float().permute(2, 0, 1).unsqueeze(0).to(device)
             with torch.no_grad():
-                image_embedding = medsam_lite_model.image_encoder(img_256_tensor)
+                if use_dual_modal:
+                    # 双模态模型推理: 只使用TRUS, MRI设为None
+                    image_embedding = medsam_lite_model.trus_encoder(img_256_tensor)
+                else:
+                    # 单模态模型推理
+                    image_embedding = medsam_lite_model.image_encoder(img_256_tensor)
 
             gt = gt_3D[i,:,:] # (H, W)
             label_ids = np.unique(gt)[1:]
@@ -379,6 +502,8 @@ def MedSAM_infer_npz(gt_path_file):
             idx = int(seg_3D.shape[0] / 2)
             box_dict = box_list[idx]
             fig, ax = plt.subplots(1, 3, figsize=(15, 5))
+            
+            # 直接使用原始图像进行可视化 (与原始版本保持一致)
             ax[0].imshow(img_3D[idx], cmap='gray')
             ax[1].imshow(img_3D[idx], cmap='gray')
             ax[2].imshow(img_3D[idx], cmap='gray')

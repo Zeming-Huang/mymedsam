@@ -9,7 +9,7 @@ import subprocess
 import sys
 from datetime import datetime
 
-def run_evaluation(checkpoint_path, model_name, data_root="../data/npy/MR_Prostate", device="cuda:0"):
+def run_evaluation(checkpoint_path, model_name, data_root="../data/npy/MR_Prostate", device="cuda:0", dual_modal=False):
     """运行单个模型的评估"""
     
     # 创建输出目录
@@ -18,12 +18,16 @@ def run_evaluation(checkpoint_path, model_name, data_root="../data/npy/MR_Prosta
     
     # 构建命令
     cmd = [
-        sys.executable, "flexible_evaluate.py",
+        sys.executable, "inference_3D.py",
         "-data_root", data_root,
-        "-checkpoint", checkpoint_path,
-        "-output_dir", output_dir,
+        "-pred_save_dir", output_dir,
+        "-medsam_lite_checkpoint_path", checkpoint_path,
         "-device", device
     ]
+    
+    # 如果是双模态模型，添加双模态参数
+    if dual_modal:
+        cmd.append("--dual_modal")
     
     print(f"\n{'='*60}")
     print(f"评估模型: {model_name}")
@@ -48,14 +52,16 @@ def main():
     # 定义要评估的模型
     models_to_evaluate = [
         {
-            "name": "Original_LiteMedSAM",
-            "checkpoint": "work_dir/MedSAM/lite_medsam.pth",
-            "description": "原始Lite-MedSAM模型（未微调）"
+            "name": "Dual_Modal_MedSAM",
+            "checkpoint": "workdir/dual_modal_lesion_pretrained/dual_modal_best.pth",
+            "description": "双模态MedSAM模型（MRI引导TRUS）",
+            "dual_modal": True
         },
         {
-            "name": "Fine_tuned_LiteMedSAM", 
-            "checkpoint": "work_dir/MR_Prostate/medsam_lite_best_inference.pth",
-            "description": "微调后的Lite-MedSAM模型"
+            "name": "Single_Modal_TRUS",
+            "checkpoint": "work_dir/MR_TRUS_MedSAM_Lite/medsam_lite_best_inference217.pth",
+            "description": "单模态TRUS模型",
+            "dual_modal": False
         }
     ]
     
@@ -80,8 +86,9 @@ def main():
         success, output_dir = run_evaluation(
             checkpoint_path=model["checkpoint"],
             model_name=model["name"],
-            data_root="../data/npy/MR_Prostate",
-            device="cuda:0"
+            data_root="E:\\ProstateCancer\\data\\npy\\TRUS_MRI_paired_val_lesion\\trus\\channel_1",
+            device="cuda:0",
+            dual_modal=model.get("dual_modal", False)
         )
         
         if success:

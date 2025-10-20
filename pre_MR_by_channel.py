@@ -18,12 +18,12 @@ img_name_suffix = ".nii.gz"  # 图像文件后缀
 gt_name_suffix = ".nii.gz"  # 标签文件后缀
 prefix = modality + "_" + anatomy + "_"
 
-# 修改为您的实际数据路径
+# 修改为您的实际数据路径 - MRI训练数据
 nii_path = r'E:\ProstateCancer\dataset\TRUS-MRI\val\us_images'
 gt_path = r'E:\ProstateCancer\dataset\TRUS-MRI\val\us_labels'
-base_npy_path = r'E:\ProstateCancer\data\npy\TRUS_MRI_val_by_channel'
+base_npy_path = r'E:\ProstateCancer\data\npy\TRUS_MRI_paired_val_lesion\trus'
 
-image_size = 1024
+image_size = 256
 voxel_num_thre2d = 10  # 进一步降低阈值，避免移除有效标签
 voxel_num_thre3d = 50  # 进一步降低阈值，避免移除有效标签
 
