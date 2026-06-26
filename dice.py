@@ -348,8 +348,8 @@ def compare_and_visualize(pred_path, gt_path, pred_key='segs', gt_key='gts'):
 if __name__ == '__main__':
     # 请在这里替换为您的实际文件路径
     # 注意：Windows路径中的反斜杠 `\` 最好写成 `\\` 或者在字符串前加 `r`
-    prediction_file_path = r"E:\ProstateCancer\MedSam\tinyMedSAM\results\dual_modal_final_v2\channel_1\TRUS_Prostate_case000070.npz"
-    ground_truth_file_path = r"E:\ProstateCancer\data\npy\TRUS_MRI_paired_val_lesion\trus\channel_1\TRUS_Prostate_case000070.npz"
+    prediction_file_path = r"E:\ProstateCancer\MedSam\tinyMedSAM\results\channel_0_dual_modal_extended\channel_0\TRUS_Prostate_case000068.npz"
+    ground_truth_file_path = r"E:\ProstateCancer\data\npy\TRUS_MRI_paired_val_lesion\trus\channel_0\TRUS_Prostate_case000068.npz"
 
     # 调用函数进行比较和可视化
     # 根据您的文件，预测键是 'segs'，真实标签键是 'gts'
